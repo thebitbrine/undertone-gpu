@@ -41,5 +41,8 @@ jobs:
           img=ghcr.io/${{ env.OWNER }}/undertone-gpu:${{ github.sha }}
           docker run --rm --entrypoint python $img -c "import onnx_asr, onnxruntime, numpy; print(onnxruntime.__version__, onnxruntime.get_available_providers()); onnx_asr.load_model('nemo-parakeet-tdt-0.6b-v2', '/models/parakeet', providers=['CPUExecutionProvider']); print('asr loads offline')"
           docker run --rm --entrypoint sh $img -c "ls -la /opt/nemo/bin /models && du -sh /models /opt/nemo"
+          # ffmpeg must decode inside the image exactly as the worker calls it (pilot Nov 27: a global NeMo lib path broke it)
+          docker run --rm --entrypoint sh $img -c "ffmpeg -nostdin -v error -f lavfi -i sine=frequency=440:duration=3 -f mp3 - | ffmpeg -nostdin -v error -i pipe:0 -ac 1 -ar 16000 -f s16le pipe:1 | wc -c" | tee /tmp/pcm.txt
+          test "$(cat /tmp/pcm.txt)" -ge 90000
           ! docker run --rm $img   # no UT_API/UT_TOKEN: must refuse to start
           docker image ls $img

@@ -22,6 +22,8 @@ FAKE_SPEED = float(os.environ.get("UT_FAKE_SPEED", "400"))       # fake mode: x 
 EXTRA = json.loads(os.environ.get("UT_EXTRA_HEADERS", "{}"))     # tests only (local, no backend in front)
 NEMO = os.environ.get("UT_NEMO", "/opt/nemo/bin/nemo-speech")
 DIAR_MODEL = os.environ.get("UT_DIAR_MODEL", "/models/Nemotron-3-Diarization.q8_0.gguf")
+# NeMo's own libraries only for the nemo-speech process (global, they break ffmpeg: pilot Nov 27)
+NEMO_ENV = dict(os.environ, LD_LIBRARY_PATH=":".join(x for x in (os.environ.get("UT_NEMO_LIBS", ""), os.environ.get("LD_LIBRARY_PATH", "")) if x))
 SHM = os.environ.get("UT_SHM", "/dev/shm" if os.path.isdir("/dev/shm") else os.environ.get("TEMP", "/tmp"))
 UA = "NoiseTranscribe/1.0 (+https://bringnoise.com)"
 API_DEAD_S = int(os.environ.get("UT_API_DEAD_S", "600"))
@@ -213,7 +215,7 @@ def diarize(pcm, eid):
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(pcm)
         for dev in ("cuda", "cpu"):
             r = subprocess.run([NEMO, "diarize", wav_p, "--device", dev, "--model", DIAR_MODEL, "--preset", "v3-offline", "--format", "rttm",
-                                "--force", "--output", rttm], capture_output=True, timeout=3 * 3600)
+                                "--force", "--output", rttm], capture_output=True, timeout=3 * 3600, env=NEMO_ENV)
             if r.returncode == 0 and os.path.exists(rttm):
                 break
             log(f"diarize on {dev} failed:", r.stderr.decode("utf-8", "replace")[-300:])

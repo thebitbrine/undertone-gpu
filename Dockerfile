@@ -31,7 +31,9 @@ RUN cd /tmp && f=nemo-speech-${NEMO_VER}-linux-x86_64-cuda.tar.gz \
  && ls -la /opt/nemo /opt/nemo/bin
 
 ENV HF_HUB_OFFLINE=1 UT_ASR_DIR=/models/parakeet UT_VAD_DIR=/models/silero UT_NEMO=/opt/nemo/bin/nemo-speech UT_DIAR_MODEL=/models/Nemotron-3-Diarization.q8_0.gguf \
-    LD_LIBRARY_PATH=/opt/nemo/lib:/opt/nemo/lib64
+    UT_NEMO_LIBS=/opt/nemo/lib:/opt/nemo/lib64
+# NOT a global LD_LIBRARY_PATH: NeMo's bundled libstdc++ is older than Debian's and breaks ffmpeg (pilot, Nov 27).
+# gpu_worker.py hands UT_NEMO_LIBS to the nemo-speech process only.
 
 COPY gpu_worker.py /app/gpu_worker.py
 WORKDIR /app
