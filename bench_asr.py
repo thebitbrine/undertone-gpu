@@ -41,6 +41,8 @@ def pcm(path):
         src = "pipe:0"
         req = urllib.request.Request(path, headers={"User-Agent": UA})
         data = urllib.request.urlopen(req, timeout=300).read()
+        import hashlib     # hosts insert ads per download: same sha as the box's copy = same audio as its CPU words
+        print(f"fetched {len(data)} bytes sha256 {hashlib.sha256(data).hexdigest()}", flush=True)
     else:
         data = None
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", src, "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
