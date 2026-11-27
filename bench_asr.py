@@ -37,6 +37,9 @@ CONFIGS = {
     "s4b16":  dict(dec="bat", vad="cpu",     bs=16, maxs=20, slots=4),
     "s4b8":   dict(dec="bat", vad="cpu",     bs=8,  maxs=20, slots=4),
     "s6b8":   dict(dec="bat", vad="cpu",     bs=8,  maxs=20, slots=6),
+    "s3ref":  dict(dec="ref", vad="cpu",     bs=8,  maxs=20, slots=3),
+    "s4ref":  dict(dec="ref", vad="cpu",     bs=8,  maxs=20, slots=4),
+    "s6ref":  dict(dec="ref", vad="cpu",     bs=8,  maxs=20, slots=6),
 }
 
 
