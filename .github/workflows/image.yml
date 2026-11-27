@@ -36,7 +36,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=Undertone GPU worker (no secrets inside)
-      - name: Smoke (no GPU here: imports, files, entrypoint refuses without a token)
+      - name: "Smoke (no GPU here): imports, files, entrypoint refuses without a token"
         run: |
           img=ghcr.io/${{ env.OWNER }}/undertone-gpu:${{ github.sha }}
           docker run --rm --entrypoint python $img -c "import onnx_asr, onnxruntime, numpy; print(onnxruntime.__version__, onnxruntime.get_available_providers())"
