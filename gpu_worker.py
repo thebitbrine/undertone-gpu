@@ -348,8 +348,11 @@ def heartbeat(every):
 def bench():
     """UT_BENCH=1: no queue, no token. Runs bench_asr.py on UT_BENCH_URLS (space separated) and prints to the log,
     then idles so the log can be read before the machine is destroyed by whoever rented it."""
+    import base64      # URLs carry & ? = : base64 of newline-separated URLs survives Vast's '-e K=V' env string
+    b64 = os.environ.get("UT_BENCH_URLS_B64")
+    urls = base64.b64decode(b64).decode().split() if b64 else os.environ.get("UT_BENCH_URLS", "").split()
     cmd = [sys.executable, "-u", "/app/bench_asr.py", os.environ.get("UT_ASR_DIR", ""), os.environ.get("UT_VAD_DIR", ""),
-           *os.environ.get("UT_BENCH_URLS", "").split(), "--configs=" + os.environ.get("UT_BENCH_CONFIGS", "old,vadcpu,b16,b32,s2,s3"),
+           *urls, "--configs=" + os.environ.get("UT_BENCH_CONFIGS", "old,vadcpu,b16,b32,s2,s3"),
            "--dump=" + os.environ.get("UT_BENCH_DUMP", "")]
     log("bench:", " ".join(cmd[2:4]), "configs", cmd[-2])
     r = subprocess.run(cmd)
