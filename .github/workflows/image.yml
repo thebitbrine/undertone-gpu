@@ -39,7 +39,7 @@ jobs:
       - name: "Smoke (no GPU here): imports, files, entrypoint refuses without a token"
         run: |
           img=ghcr.io/${{ env.OWNER }}/undertone-gpu:${{ github.sha }}
-          docker run --rm --entrypoint python $img -c "import onnx_asr, onnxruntime, numpy; print(onnxruntime.__version__, onnxruntime.get_available_providers())"
+          docker run --rm --entrypoint python $img -c "import onnx_asr, onnxruntime, numpy; print(onnxruntime.__version__, onnxruntime.get_available_providers()); onnx_asr.load_model('nemo-parakeet-tdt-0.6b-v2', '/models/parakeet', providers=['CPUExecutionProvider']); print('asr loads offline')"
           docker run --rm --entrypoint sh $img -c "ls -la /opt/nemo/bin /models && du -sh /models /opt/nemo"
-          docker run --rm $img; test $? -ne 0
+          ! docker run --rm $img   # no UT_API/UT_TOKEN: must refuse to start
           docker image ls $img

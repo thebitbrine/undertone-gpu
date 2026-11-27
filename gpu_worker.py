@@ -177,8 +177,9 @@ def asr_model():
         if "CUDAExecutionProvider" not in ort.get_available_providers():
             raise Stop("no CUDA provider in onnxruntime: not taking work on CPU")
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-        m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v2", providers=providers)
-        vad = onnx_asr.load_vad("silero")
+        # plain folders baked into the image (UT_ASR_DIR / UT_VAD_DIR); unset = Hugging Face download (local tests)
+        m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v2", os.environ.get("UT_ASR_DIR") or None, providers=providers)
+        vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None)
         _asr = m.with_vad(vad).with_timestamps()
     return _asr
 
