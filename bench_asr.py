@@ -172,7 +172,9 @@ def main():
                   f"  identical {same}  slots same {slots_same}  | gpu before [{g0}] after [{g1}]", flush=True)
             if cname in dump:
                 blob = base64.b64encode(gzip.compress(json.dumps(words).encode())).decode()
-                print(f"WORDS {cname} {name} {blob}", flush=True)
+                parts = [blob[i:i + 400] for i in range(0, len(blob), 400)]     # Vast's log cuts lines at ~500 chars
+                for i, part in enumerate(parts):
+                    print(f"WORDS {cname} {name} {i} {len(parts)} {part}", flush=True)
         fastasr.reference()
     print("\nJSON " + json.dumps(out), flush=True)
 
