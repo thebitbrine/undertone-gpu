@@ -29,11 +29,15 @@ UA = "NoiseTranscribe/1.0 (+https://bringnoise.com)"
 API_DEAD_S = int(os.environ.get("UT_API_DEAD_S", "600"))
 JOB_MAX_S = int(os.environ.get("UT_JOB_MAX_S", "2700"))       # a job held longer is let go (its lease runs out)
 EMPTY_TRIES = int(os.environ.get("UT_EMPTY_TRIES", "6"))
-# ASR speed knobs (Nov 27 tuning; the first pilot ran ~29x per RTX 3090 with onnx-asr's per-segment decoder):
-BATCHED = os.environ.get("UT_BATCHED_DECODE", "1") == "1"      # fastasr: one decoder call per step for the whole VAD batch
-VAD_BATCH = int(os.environ.get("UT_VAD_BATCH", "16"))          # segments encoded + decoded together (onnx-asr default 8)
-ASR_SLOTS = int(os.environ.get("UT_ASR_SLOTS", "2"))           # episodes in the ASR step at once on one GPU
+# ASR speed knobs. Nov 27 bench on rented RTX 3090s (3 episodes): the pilot's ~30-50x ASR step was mostly Silero VAD
+# on CUDA (a GPU round trip per 32 ms frame). VAD on CPU: ~125x, words identical. 3 episodes in ASR at once: ~215x
+# (4: 218x, 6: 222x). The batched decoder (fastasr) adds nothing once episodes overlap and moves 1 word in 4.4k: off.
+BATCHED = os.environ.get("UT_BATCHED_DECODE", "0") == "1"      # fastasr: one decoder call per step for the whole VAD batch
+VAD_CPU = os.environ.get("UT_VAD_CPU", "1") == "1"             # 0 = the pilot's setup (default provider = CUDA), bench only
+VAD_BATCH = int(os.environ.get("UT_VAD_BATCH", "8"))           # segments encoded together (onnx-asr default, = the box)
+ASR_SLOTS = int(os.environ.get("UT_ASR_SLOTS", "3"))           # episodes in the ASR step at once on one GPU
 DIAR_SLOTS = int(os.environ.get("UT_DIAR_SLOTS", "1"))
+MIN_PARALLEL = int(os.environ.get("UT_MIN_PARALLEL", ASR_SLOTS + DIAR_SLOTS + 2))   # in hand: every slot busy + two fetching ahead
 PIPELINE = ("v1-gpu-fake:none" if FAKE else
             "v1-gpu:parakeet-tdt-0.6b-v2-fp32-cuda" + ("-batched" if BATCHED else "") + "+silero"
             "|nemotron-3-diarization-q8-offline-cuda") + "|rules-2"
@@ -193,10 +197,13 @@ def asr_model():
         m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v2", os.environ.get("UT_ASR_DIR") or None, providers=providers)
         # VAD on CPU, one thread: Silero makes one call per 32 ms frame (~112k per audio hour). Left to the default
         # provider it ran on CUDA, a GPU round trip per frame (Nov 27 bench). Same model, same segments.
-        so = ort.SessionOptions()
-        so.intra_op_num_threads = 1
-        so.inter_op_num_threads = 1
-        vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None, providers=["CPUExecutionProvider"], sess_options=so)
+        if VAD_CPU:
+            so = ort.SessionOptions()
+            so.intra_op_num_threads = 1
+            so.inter_op_num_threads = 1
+            vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None, providers=["CPUExecutionProvider"], sess_options=so)
+        else:
+            vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None)
         _asr = m.with_vad(vad, batch_size=VAD_BATCH).with_timestamps()
     return _asr
 
@@ -361,9 +368,62 @@ def bench():
         time.sleep(3600)
 
 
+def bench_e2e():
+    """UT_BENCH=e2e: the real per-episode path (stream fetch + ffmpeg, ASR in its slots, diarization in its slot), no
+    queue, over UT_BENCH_URLS_B64. Two passes on the same machine:
+      pilot: VAD on the default provider (CUDA), ONE model step at a time (ASR and diarization share one lock, like
+             the pilot's gpu_lock), 3 episodes in hand, the URLs once;
+      new:   VAD on CPU, ASR_SLOTS episodes in ASR + 1 in diarization, MIN_PARALLEL in hand, the URLs UT_BENCH_REPEAT times.
+    Prints audio hours / wall = x realtime per pass, then idles until destroyed."""
+    global _asr, VAD_CPU, asr_slots, diar_slots
+    import base64
+    from concurrent.futures import ThreadPoolExecutor
+    base = base64.b64decode(os.environ["UT_BENCH_URLS_B64"]).decode().split()
+    passes = os.environ.get("UT_BENCH_PASSES", "pilot,new").split(",")
+    for name in passes:
+        if name == "pilot":
+            VAD_CPU, _asr = False, None
+            asr_slots = diar_slots = threading.BoundedSemaphore(1)
+            hand, urls = 3, base
+        else:
+            VAD_CPU, _asr = True, None
+            asr_slots, diar_slots = threading.BoundedSemaphore(ASR_SLOTS), threading.BoundedSemaphore(DIAR_SLOTS)
+            hand, urls = MIN_PARALLEL, base * int(os.environ.get("UT_BENCH_REPEAT", "4"))
+        asr_model()
+        log(f"e2e pass {name}: {len(urls)} episodes, in hand {hand}, VAD {'cpu' if VAD_CPU else 'default'}")
+        done = []
+
+        def one(i, url):
+            t0 = time.time()
+            pcm, facts = stream_pcm(url, f"bench-{i}")
+            t1 = time.time()
+            with asr_slots:
+                ta = time.time(); words = transcribe(pcm); asr_s = time.time() - ta
+            with diar_slots:
+                td = time.time(); segs = diarize(pcm, f"bench-{i}"); diar_s = time.time() - td
+            done.append(facts["duration_s"])
+            log(f"e2e {name} ep {i}: {facts['duration_s'] / 60:.1f} min fetch {t1 - t0:.1f}s asr {asr_s:.1f}s diar {diar_s:.1f}s "
+                f"words {len(words)} speakers {len({s[2] for s in segs})}")
+        t = time.time()
+        with ThreadPoolExecutor(max_workers=hand) as pool:
+            for f in [pool.submit(one, i, u) for i, u in enumerate(urls)]:
+                try:
+                    f.result()
+                except Exception as x:
+                    log("e2e episode failed:", x)
+        wall = time.time() - t
+        log(f"E2E RESULT {name}: {len(done)} episodes {sum(done) / 3600:.2f} h audio in {wall:.0f}s = "
+            f"{sum(done) / wall:.1f}x realtime")
+    log("BENCH DONE")
+    while True:
+        time.sleep(3600)
+
+
 def main():
     if os.environ.get("UT_BENCH") == "1":
         return bench()
+    if os.environ.get("UT_BENCH") == "e2e":
+        return bench_e2e()
     if not API or not TOKEN:
         sys.exit("UT_API and UT_TOKEN are required")
     info = {"gpu": GPU_ID, "pipeline": PIPELINE, "fake": FAKE}
@@ -391,6 +451,7 @@ def main():
         return 2
     log("hello ok:", cfg)
     every, batch, par, max_feed = cfg["heartbeat_s"], cfg["batch"], cfg["parallel"], cfg["max_feed_s"]
+    par = max(par, MIN_PARALLEL)      # the box's 'parallel' predates ASR slots; fewer would leave slots idle
     threading.Thread(target=heartbeat, args=(every,), daemon=True).start()
     pool = ThreadPoolExecutor(max_workers=par)
     futs, empty, why = [], 0, "stopped"
