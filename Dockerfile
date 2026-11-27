@@ -35,6 +35,6 @@ ENV HF_HUB_OFFLINE=1 UT_ASR_DIR=/models/parakeet UT_VAD_DIR=/models/silero UT_NE
 # NOT a global LD_LIBRARY_PATH: NeMo's bundled libstdc++ is older than Debian's and breaks ffmpeg (pilot, Nov 27).
 # gpu_worker.py hands UT_NEMO_LIBS to the nemo-speech process only.
 
-COPY gpu_worker.py /app/gpu_worker.py
+COPY gpu_worker.py fastasr.py bench_asr.py /app/
 WORKDIR /app
 ENTRYPOINT ["python", "-u", "/app/gpu_worker.py"]

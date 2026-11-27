@@ -29,12 +29,19 @@ UA = "NoiseTranscribe/1.0 (+https://bringnoise.com)"
 API_DEAD_S = int(os.environ.get("UT_API_DEAD_S", "600"))
 JOB_MAX_S = int(os.environ.get("UT_JOB_MAX_S", "2700"))       # a job held longer is let go (its lease runs out)
 EMPTY_TRIES = int(os.environ.get("UT_EMPTY_TRIES", "6"))
+# ASR speed knobs (Nov 27 tuning; the first pilot ran ~29x per RTX 3090 with onnx-asr's per-segment decoder):
+BATCHED = os.environ.get("UT_BATCHED_DECODE", "1") == "1"      # fastasr: one decoder call per step for the whole VAD batch
+VAD_BATCH = int(os.environ.get("UT_VAD_BATCH", "16"))          # segments encoded + decoded together (onnx-asr default 8)
+ASR_SLOTS = int(os.environ.get("UT_ASR_SLOTS", "2"))           # episodes in the ASR step at once on one GPU
+DIAR_SLOTS = int(os.environ.get("UT_DIAR_SLOTS", "1"))
 PIPELINE = ("v1-gpu-fake:none" if FAKE else
-            "v1-gpu:parakeet-tdt-0.6b-v2-fp32-cuda+silero|nemotron-3-diarization-q8-offline-cuda") + "|rules-2"
+            "v1-gpu:parakeet-tdt-0.6b-v2-fp32-cuda" + ("-batched" if BATCHED else "") + "+silero"
+            "|nemotron-3-diarization-q8-offline-cuda") + "|rules-2"
 
 state = {"last_ok": time.time(), "stop": False, "bytes": 0, "inhand": {}, "gone": set(), "done": 0}
 lock = threading.Lock()
-gpu_lock = threading.Lock()      # one model step on the GPU at a time; fetch/decode of the others run meanwhile
+asr_slots = threading.BoundedSemaphore(ASR_SLOTS)     # fetch/decode of other episodes run meanwhile
+diar_slots = threading.BoundedSemaphore(DIAR_SLOTS)
 
 
 def log(*a):
@@ -179,10 +186,18 @@ def asr_model():
         if "CUDAExecutionProvider" not in ort.get_available_providers():
             raise Stop("no CUDA provider in onnxruntime: not taking work on CPU")
         providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        if BATCHED:
+            import fastasr
+            fastasr.install()
         # plain folders baked into the image (UT_ASR_DIR / UT_VAD_DIR); unset = Hugging Face download (local tests)
         m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v2", os.environ.get("UT_ASR_DIR") or None, providers=providers)
-        vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None)
-        _asr = m.with_vad(vad).with_timestamps()
+        # VAD on CPU, one thread: Silero makes one call per 32 ms frame (~112k per audio hour). Left to the default
+        # provider it ran on CUDA, a GPU round trip per frame (Nov 27 bench). Same model, same segments.
+        so = ort.SessionOptions()
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        vad = onnx_asr.load_vad("silero", os.environ.get("UT_VAD_DIR") or None, providers=["CPUExecutionProvider"], sess_options=so)
+        _asr = m.with_vad(vad, batch_size=VAD_BATCH).with_timestamps()
     return _asr
 
 
@@ -249,6 +264,8 @@ def work(j, max_feed_s):
     try:
         state["inhand"][eid] = {"episode_id": eid, "lease_id": j["lease_id"], "stage": "fetch", "_t": time.time()}
         pcm, facts = stream_pcm(j["url"], eid)
+        if FAKE and os.environ.get("UT_FAKE_BROKEN") == "1":
+            raise RuntimeError("fake: this machine fails every job (test)")
         dur = facts["duration_s"]
         if dur < 20 or dur > max_feed_s:
             api(f"/fail/{eid}", {"lease_id": j["lease_id"], "skip": True, "pipeline": PIPELINE,
@@ -256,15 +273,22 @@ def work(j, max_feed_s):
             return
         t1 = time.time()
         state["inhand"][eid]["stage"] = "asr"
-        with gpu_lock:
-            if FAKE:
+        # each model step is timed from inside its slot, so waiting for the GPU is not counted as ASR/diar time
+        if FAKE:
+            with asr_slots:
+                ta = time.time()
                 words, segs = fake_models(pcm)
-                t2 = time.time()
-            else:
+                asr_s, diar_s = time.time() - ta, 0.0
+        else:
+            with asr_slots:
+                ta = time.time()
                 words = transcribe(pcm)
-                t2 = time.time()
-                state["inhand"][eid]["stage"] = "diar"
+                asr_s = time.time() - ta
+            state["inhand"][eid]["stage"] = "diar"
+            with diar_slots:
+                td = time.time()
                 segs = diarize(pcm, eid)
+                diar_s = time.time() - td
         t3 = time.time()
         del pcm
         if eid in state["gone"]:
@@ -272,7 +296,7 @@ def work(j, max_feed_s):
             return
         state["inhand"][eid]["stage"] = "post"
         r = api(f"/result/{eid}", {"lease_id": j["lease_id"], "pipeline": PIPELINE, "facts": facts, "words": words, "segments": segs,
-                                   "timings": {"fetch_s": round(t1 - t0, 1), "asr_s": round(t2 - t1, 1), "diar_s": round(t3 - t2, 1),
+                                   "timings": {"fetch_s": round(t1 - t0, 1), "asr_s": round(asr_s, 1), "diar_s": round(diar_s, 1),
                                                "total_s": round(time.time() - t0, 1)}}, gz=True)
         if r and r.get("conflict"):
             log("result for", eid, "refused (already done elsewhere)")
@@ -321,7 +345,22 @@ def heartbeat(every):
             state["stop"] = True
 
 
+def bench():
+    """UT_BENCH=1: no queue, no token. Runs bench_asr.py on UT_BENCH_URLS (space separated) and prints to the log,
+    then idles so the log can be read before the machine is destroyed by whoever rented it."""
+    cmd = [sys.executable, "-u", "/app/bench_asr.py", os.environ.get("UT_ASR_DIR", ""), os.environ.get("UT_VAD_DIR", ""),
+           *os.environ.get("UT_BENCH_URLS", "").split(), "--configs=" + os.environ.get("UT_BENCH_CONFIGS", "old,vadcpu,b16,b32,s2,s3"),
+           "--dump=" + os.environ.get("UT_BENCH_DUMP", "")]
+    log("bench:", " ".join(cmd[2:4]), "configs", cmd[-2])
+    r = subprocess.run(cmd)
+    log("BENCH DONE rc", r.returncode)
+    while True:
+        time.sleep(3600)
+
+
 def main():
+    if os.environ.get("UT_BENCH") == "1":
+        return bench()
     if not API or not TOKEN:
         sys.exit("UT_API and UT_TOKEN are required")
     info = {"gpu": GPU_ID, "pipeline": PIPELINE, "fake": FAKE}
