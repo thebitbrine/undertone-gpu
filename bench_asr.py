@@ -32,6 +32,11 @@ CONFIGS = {
     "s2":     dict(dec="bat", vad="cpu",     bs=32, maxs=20, slots=2),
     "s3":     dict(dec="bat", vad="cpu",     bs=32, maxs=20, slots=3),
     "s4":     dict(dec="bat", vad="cpu",     bs=32, maxs=20, slots=4),
+    "s2b16":  dict(dec="bat", vad="cpu",     bs=16, maxs=20, slots=2),
+    "s3b16":  dict(dec="bat", vad="cpu",     bs=16, maxs=20, slots=3),
+    "s4b16":  dict(dec="bat", vad="cpu",     bs=16, maxs=20, slots=4),
+    "s4b8":   dict(dec="bat", vad="cpu",     bs=8,  maxs=20, slots=4),
+    "s6b8":   dict(dec="bat", vad="cpu",     bs=8,  maxs=20, slots=6),
 }
 
 
@@ -136,8 +141,13 @@ def main():
             asr = model.with_vad(vads[c["vad"]], batch_size=c["bs"], max_speech_duration_s=c["maxs"]).with_timestamps()
             outs = [None] * c["slots"]
 
+            errs = []
+
             def one(i):
-                outs[i] = words_of(asr.recognize(wav, sample_rate=16000))
+                try:
+                    outs[i] = words_of(asr.recognize(wav, sample_rate=16000))
+                except Exception as x:          # e.g. GPU out of memory: report, go on with the next config
+                    errs.append(f"{type(x).__name__}: {str(x)[-200:]}")
             th = [threading.Thread(target=one, args=(i,)) for i in range(c["slots"])]
             g0 = gpu_info()
             t = time.time()
@@ -145,6 +155,10 @@ def main():
             for x in th: x.join()
             tt = time.time() - t
             g1 = gpu_info()
+            if errs or any(o is None for o in outs):
+                res[cname] = {"error": errs[:1]}
+                print(f"{cname:>7}: FAILED {errs[:1]} | gpu after [{g1}]", flush=True)
+                continue
             words = outs[0]
             if base is None:
                 base = words
